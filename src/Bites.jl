@@ -374,6 +374,103 @@ end
   return counts
 end
 
+# After extinction at step s nothing changes: infected counts stay 0 and recovered counts stay put.
+function fill_after_extinction!(s::Int, n_steps::Int, infected::NTuple{4, Vector{Int64}}, recovered::NTuple{3, Vector{Int64}})
+  for t in (s + 1):n_steps
+    for v in infected
+      v[t] = 0
+    end
+    for v in recovered
+      v[t] = v[s]
+    end
+  end
+  return nothing
+end
+
+# Mosquito replacements in the r steps after the current one: a mosquito of age a is replaced each time its age
+# passes life_span, i.e. fld(a + r, life_span + 1) times.
+remaining_births(age::Vector{Int}, life_span::Int, r::Int) = r > 0 ? sum(a -> fld(a + r, life_span + 1), age; init=0) : 0
+
+# Mosquito survival schedule: s[a + 1] is the probability that a mosquito of age a (steps since emergence)
+# survives to age a + 1; ages past the end of the vector use its last entry, which must therefore be below 1.
+# A fixed life span Λ (replacement on reaching age Λ + 1) is the schedule [ones(Λ); 0.0].
+function check_mosquito_survival(mosquito_survival::AbstractVector{<:Real})
+  s = Vector{Float64}(mosquito_survival)
+  isempty(s) && throw(ArgumentError("mosquito_survival is empty"))
+  all(x -> 0 <= x <= 1, s) || throw(ArgumentError("mosquito_survival must lie in [0, 1]"))
+  s[end] < 1 || throw(ArgumentError("the last entry of mosquito_survival applies to every later age, so it must be below 1"))
+  return s
+end
+
+function survival_schedule(mosquito_life_span, mosquito_survival)
+  if mosquito_survival === nothing
+    mosquito_life_span === nothing && throw(ArgumentError("give mosquito_life_span or mosquito_survival"))
+    mosquito_life_span >= 0 || throw(ArgumentError("mosquito_life_span must be non-negative"))
+    return vcat(ones(Int(mosquito_life_span)), 0.0)
+  end
+  mosquito_life_span === nothing || throw(ArgumentError("give either mosquito_life_span or mosquito_survival, not both"))
+  return check_mosquito_survival(mosquito_survival)
+end
+
+# Survivorship from emergence, l[x + 1] = P(alive at age x), up to and including the first age at which it is
+# `tol` or less. The stable age distribution of a population whose deaths are replaced by newborns is l / sum(l).
+function survivorship(s::Vector{Float64}; tol::Float64=1e-12, max_age::Int=1_000_000)
+  l = [1.0]
+  while l[end] > tol
+    length(l) > max_age && throw(ArgumentError("mosquito_survival implies mosquitoes older than $(max_age) steps; lower its last entry"))
+    a = length(l) - 1
+    push!(l, l[end] * s[min(a + 1, length(s))])
+  end
+  return l
+end
+
+# n ages drawn from the stable age distribution
+function draw_stable_ages(l::Vector{Float64}, n::Integer)
+  cum = cumsum(l)
+  return [min(searchsortedfirst(cum, rand() * cum[end]), length(l)) - 1 for _ in 1:n]
+end
+
+@inline function survives_step(s::Vector{Float64}, age::Int)
+  p = @inbounds s[min(age + 1, length(s))]
+  return p >= 1.0 || (p > 0.0 && rand() < p)
+end
+
+# With a survival schedule, replacements after an early stop are random: simulate the ageing of the r steps left.
+function simulate_remaining_births!(age::Vector{Int}, s::Vector{Float64}, r::Int)
+  births = 0
+  for _ in 1:r
+    @inbounds for m in eachindex(age)
+      if survives_step(s, age[m])
+        age[m] += 1
+      else
+        age[m] = 0
+        births += 1
+      end
+    end
+  end
+  return births
+end
+
+# Infectious meals K of a mosquito infected at a blood meal, at an age drawn from the stable age distribution.
+# Returns P(K >= j) for j = 1, 2, ...: it feeds every L steps and is infectious from the k_min-th meal after
+# infection, so K >= j if it survives (k_min + j - 1) * L more steps. Averaged over the age at infection, which
+# is proportional to l, that is the sum of l from age (k_min + j - 1) * L on, divided by sum(l).
+function infectious_meal_tails(l::Vector{Float64}, L::Int, k_min::Int)
+  total = sum(l)
+  suffix = reverse(cumsum(reverse(l)))   # suffix[x + 1] = sum of l over ages x and older
+  tails = Float64[]
+  j = 1
+  while true
+    c = (k_min + j - 1) * L
+    c + 1 > length(l) && break
+    t = suffix[c + 1] / total
+    t > 0 || break
+    push!(tails, t)
+    j += 1
+  end
+  return tails
+end
+
 """
   bite_steps_quad_decay(
     n_steps::Int64,
@@ -406,6 +503,9 @@ end
     bird_incubation_time::Int=10,
     mosquito_incubation_time::Int=4,
     human_prob=nothing,
+    seed_bird_ids=nothing,
+    stop_when_extinct::Bool=false,
+    mosquito_survival=nothing,
   )
 
 Quadripartite West Nile virus simulation (birds = reservoir, mosquitoes = vector, humans and horses =
@@ -426,9 +526,27 @@ its own weight. With uniform weights the share of bites that land on birds is th
 ## Infection model
 Newly infected birds and mosquitoes are latent for `bird_incubation_time` / `mosquito_incubation_time` steps,
 then infectious: birds for `bird_infection_time` steps, mosquitoes until death. Humans and horses are infected
-for `*_infection_time` steps and never transmit. Mosquitoes live `mosquito_life_span + 1` steps and are replaced
-by susceptible newborns. Seeded birds become infectious on the first biting step (step 2) and get the full
-infectious period, so the index case is comparable with later cases.
+for `*_infection_time` steps and never transmit. Mosquitoes live `mosquito_life_span + 1` steps (or as set by
+`mosquito_survival`, below) and are replaced by susceptible newborns. Seeded birds become infectious on the
+first biting step (step 2) and get the full infectious period, so the index case is comparable with later cases.
+
+## Mosquito survival
+By default every mosquito lives exactly `mosquito_life_span + 1` steps. With `mosquito_survival` survival is
+random and may depend on age, and `mosquito_life_span` is ignored. `mosquito_survival[a + 1]` is the probability
+that a mosquito of age `a` (steps since emergence) survives to age `a + 1`. Ages past the end of the vector use
+its last entry, which must be below 1. A constant daily survival probability `p` is `[p]`, and the fixed life
+span `Λ` is `[ones(Λ); 0.0]`. Initial ages are drawn from the stable age distribution, which is proportional to
+survivorship, so the age structure does not change during a run.
+
+## Seeding and early stopping
+`seed_birds` index birds are drawn uniformly at random. To choose them yourself (for example in proportion to
+exposure), pass their indices in `seed_bird_ids`; `seed_birds` is then ignored. With `stop_when_extinct=true`
+the run stops at the first step at which no bird or mosquito is latent or infectious and no human or horse is
+infected. Nothing can change after that step, so the remaining steps are filled in and the result is the same as
+that of the full run with the same random state; this saves most of the time spent on introductions that fail.
+With `mosquito_survival`, the mosquito replacements after the stop are random and are simulated, so
+`mosq_individuals_total` then has the full run's distribution but not its exact value; every other field is
+unchanged. It cannot be combined with `collect_bite_counts` or `network_edges`, whose logs would be cut short.
 
 ## Returns
 A `NamedTuple`; the first eight fields are, in order, the values returned by earlier versions, so
@@ -446,7 +564,9 @@ A `NamedTuple`; the first eight fields are, in order, the values returned by ear
   number of the index case and `mosquito_generations[1]` the number of mosquitoes it infected; averaged over
   replicates these estimate `R0` and `R_hv` of [`r0_analytic`](@ref);
 - `mosq_individuals_total`: mosquito individuals that lived during the run (initial population plus
-  replacements), the denominator for a per-individual mosquito attack rate.
+  replacements), the denominator for a per-individual mosquito attack rate;
+- `extinction_step`: the first step at which nothing was infected any more (0 if transmission was still going
+  on at `n_steps`).
 
 ## Optional logging
 - `collect_bite_counts=true` with a `Dict{Int,Int}` in `bite_cycle_counts`: histogram of bites per blood meal;
@@ -460,12 +580,20 @@ step, which concentrated bites on the first hosts in that order, and the chance 
 number of hosts. Replace `bite_decay=δ` with `p_extra_bite=q`, where `q` is the probability of a further bite
 after each bite (`q = 0` means exactly one bite per cycle).
 """
-function bite_steps_quad_decay(n_steps::Int64, n_birds::Int64, n_mosquitoes::Int64, n_humans::Int64, n_horses::Int64, bird_infection_time::Int64, human_infection_time::Int64, horse_infection_time::Int64, mosquito_life_span::Int64, bird_probs::Array{Float64, 1}, mosquito_probs::Array{Float64, 1}, human_probs::Array{Float64, 1}, horse_probs::Array{Float64, 1}, p_bird_to_mosquito::Float64, p_mosquito_to_bird::Float64, p_mosquito_to_human::Float64, p_mosquito_to_horse::Float64; seed_birds::Int=1, seed_mosquitoes::Int=0, seed_humans::Int=0, seed_horses::Int=0, gonotrophic_length::Int=4, p_extra_bite::Float64=0.0, collect_bite_counts::Bool=false, bite_cycle_counts::Dict{Int, Int}=Dict{Int, Int}(), network_edges::Union{Nothing, Vector{BiteEdge}}=nothing, transmission_log::Union{Nothing, Vector{TransmissionEvent}}=nothing, bird_incubation_time::Int=10, mosquito_incubation_time::Int=4, human_prob::Union{Float64, AbstractVector{<:Float64}, Nothing}=nothing, bite_decay=nothing)
+function bite_steps_quad_decay(n_steps::Int64, n_birds::Int64, n_mosquitoes::Int64, n_humans::Int64, n_horses::Int64, bird_infection_time::Int64, human_infection_time::Int64, horse_infection_time::Int64, mosquito_life_span::Int64, bird_probs::Array{Float64, 1}, mosquito_probs::Array{Float64, 1}, human_probs::Array{Float64, 1}, horse_probs::Array{Float64, 1}, p_bird_to_mosquito::Float64, p_mosquito_to_bird::Float64, p_mosquito_to_human::Float64, p_mosquito_to_horse::Float64; seed_birds::Int=1, seed_mosquitoes::Int=0, seed_humans::Int=0, seed_horses::Int=0, gonotrophic_length::Int=4, p_extra_bite::Float64=0.0, collect_bite_counts::Bool=false, bite_cycle_counts::Dict{Int, Int}=Dict{Int, Int}(), network_edges::Union{Nothing, Vector{BiteEdge}}=nothing, transmission_log::Union{Nothing, Vector{TransmissionEvent}}=nothing, bird_incubation_time::Int=10, mosquito_incubation_time::Int=4, human_prob::Union{Float64, AbstractVector{<:Float64}, Nothing}=nothing, seed_bird_ids::Union{Nothing, AbstractVector{<:Integer}}=nothing, stop_when_extinct::Bool=false, mosquito_survival::Union{Nothing, AbstractVector{<:Real}}=nothing, bite_decay=nothing)
 
   bite_decay === nothing || throw(ArgumentError("`bite_decay` has been removed; use `p_extra_bite` (probability of a further bite after each bite within a gonotrophic cycle). See the `bite_steps_quad_decay` docstring."))
   n_steps >= 1 || throw(ArgumentError("n_steps must be at least 1"))
   gonotrophic_length >= 1 || throw(ArgumentError("gonotrophic_length must be at least 1"))
   (0.0 <= p_extra_bite < 1.0) || throw(ArgumentError("p_extra_bite must be in [0, 1)"))
+  if stop_when_extinct && (collect_bite_counts || network_edges !== nothing)
+    throw(ArgumentError("stop_when_extinct=true would cut the bite logs short; do not combine it with collect_bite_counts or network_edges"))
+  end
+  if seed_bird_ids !== nothing
+    all(i -> 1 <= i <= n_birds, seed_bird_ids) || throw(ArgumentError("seed_bird_ids must lie in 1:n_birds"))
+    allunique(seed_bird_ids) || throw(ArgumentError("seed_bird_ids must be distinct"))
+  end
+  surv = mosquito_survival === nothing ? nothing : check_mosquito_survival(mosquito_survival)
 
   birds_w = HostWeights(bird_probs, n_birds, "bird_probs")
   humans_w = HostWeights(human_probs, n_humans, "human_probs")
@@ -482,9 +610,12 @@ function bite_steps_quad_decay(n_steps::Int64, n_birds::Int64, n_mosquitoes::Int
   status_humans = zeros(Int, n_humans)
   status_horses = zeros(Int, n_horses)
 
-  age_mosquitoes = Random.rand(Distributions.DiscreteUniform(0, mosquito_life_span), n_mosquitoes)
+  age_mosquitoes = surv === nothing ? Random.rand(Distributions.DiscreteUniform(0, mosquito_life_span), n_mosquitoes) :
+                   draw_stable_ages(survivorship(surv), n_mosquitoes)
   L = gonotrophic_length
   cycle_day = Random.rand(0:(L - 1), n_mosquitoes)   # phase within the gonotrophic cycle; feeds when it wraps to 0
+  births_after(r) = surv === nothing ? remaining_births(age_mosquitoes, mosquito_life_span, r) :
+                    simulate_remaining_births!(age_mosquitoes, surv, r)
 
   # transmission generation of each infected individual (-1 = never infected)
   gen_birds = fill(-1, n_birds)
@@ -496,12 +627,13 @@ function bite_steps_quad_decay(n_steps::Int64, n_birds::Int64, n_mosquitoes::Int
   mosq_ever_total = 0
   mosq_births = 0
 
-  if seed_birds > 0 && n_birds > 0
-    for idx in Random.randperm(n_birds)[1:min(seed_birds, n_birds)]
-      latent_birds[idx] = 1      # infectious from step 2 with the full infectious period
-      gen_birds[idx] = 0
-      count_generation!(bird_generations, 0)
-    end
+  # (the uniform draw is made only when no ids are given, so seeded runs reproduce earlier versions)
+  seed_ids = seed_bird_ids !== nothing ? collect(Int, seed_bird_ids) :
+             (seed_birds > 0 && n_birds > 0) ? Random.randperm(n_birds)[1:min(seed_birds, n_birds)] : Int[]
+  for idx in seed_ids
+    latent_birds[idx] = 1      # infectious from step 2 with the full infectious period
+    gen_birds[idx] = 0
+    count_generation!(bird_generations, 0)
   end
   if seed_mosquitoes > 0 && n_mosquitoes > 0
     for m in Random.randperm(n_mosquitoes)[1:min(seed_mosquitoes, n_mosquitoes)]
@@ -544,7 +676,17 @@ function bite_steps_quad_decay(n_steps::Int64, n_birds::Int64, n_mosquitoes::Int
   n_human_recovered[1] = count(<(0), status_humans)
   n_horse_recovered[1] = count(<(0), status_horses)
 
+  infected_series = (n_bird_infections, n_mosquito_infections, n_human_infections, n_horse_infections)
+  recovered_series = (n_bird_recovered, n_human_recovered, n_horse_recovered)
+  extinction_step = sum(v[1] for v in infected_series) == 0 ? 1 : 0
+  stopped = stop_when_extinct && extinction_step == 1
+  if stopped
+    fill_after_extinction!(1, n_steps, infected_series, recovered_series)
+    mosq_births += births_after(n_steps - 1)
+  end
+
   for s = 2:n_steps
+    stopped && break
 
     # infectious periods run their course
     @inbounds for i in 1:n_birds
@@ -566,10 +708,17 @@ function bite_steps_quad_decay(n_steps::Int64, n_birds::Int64, n_mosquitoes::Int
       end
     end
 
-    # mosquitoes age; those past the life span are replaced by susceptible newborns with a fresh cycle phase
+    # mosquitoes age; those that die (past the life span, or by the survival schedule) are replaced by
+    # susceptible newborns with a fresh cycle phase
     @inbounds for m in 1:n_mosquitoes
-      age_mosquitoes[m] += 1
-      if age_mosquitoes[m] > mosquito_life_span
+      if surv === nothing
+        age_mosquitoes[m] += 1
+        dies = age_mosquitoes[m] > mosquito_life_span
+      else
+        dies = !survives_step(surv, age_mosquitoes[m])
+        dies || (age_mosquitoes[m] += 1)
+      end
+      if dies
         age_mosquitoes[m] = 0
         mosq_births += 1
         status_mosquitoes[m] = 0
@@ -677,6 +826,15 @@ function bite_steps_quad_decay(n_steps::Int64, n_birds::Int64, n_mosquitoes::Int
     n_human_recovered[s] = count(<(0), status_humans)
     n_horse_recovered[s] = count(<(0), status_horses)
 
+    if extinction_step == 0 && n_bird_infections[s] + n_mosquito_infections[s] + n_human_infections[s] + n_horse_infections[s] == 0
+      extinction_step = s
+      if stop_when_extinct
+        fill_after_extinction!(s, n_steps, infected_series, recovered_series)
+        mosq_births += births_after(n_steps - s)
+        stopped = true
+      end
+    end
+
   end
 
   return (
@@ -693,8 +851,18 @@ function bite_steps_quad_decay(n_steps::Int64, n_birds::Int64, n_mosquitoes::Int
     human_generations = human_generations,
     horse_generations = horse_generations,
     mosq_individuals_total = n_mosquitoes + mosq_births,
+    extinction_step = extinction_step,
   )
 
+end
+
+# squared coefficient of variation of per-individual weights (population variance); 0 for a scalar weight
+weights_cv2(::Real) = 0.0
+function weights_cv2(w::AbstractVector{<:Real})
+  isempty(w) && return 0.0
+  m = Statistics.mean(w)
+  m > 0 || return 0.0
+  return Statistics.mean(x -> (x - m)^2, w) / m^2
 end
 
 export r0_analytic
@@ -702,21 +870,35 @@ export r0_analytic
     r0_analytic(; n_birds, n_mosquitoes, n_humans=0, n_horses=0,
                 bird_weight, human_weight=0.0, horse_weight=0.0,
                 p_bird_to_mosquito, p_mosquito_to_bird, p_mosquito_to_human=0.0, p_mosquito_to_horse=0.0,
-                bird_infection_time, mosquito_life_span, mosquito_incubation_time,
-                gonotrophic_length, p_extra_bite=0.0)
+                bird_infection_time, mosquito_life_span=nothing, mosquito_survival=nothing,
+                mosquito_incubation_time, gonotrophic_length, p_extra_bite=0.0)
 
 Expected next-generation quantities of [`bite_steps_quad_decay`](@ref) in a fully susceptible population
 (Ross–Macdonald-type calculation that follows the discrete-step mechanics of the simulation). Weights may be
-scalars (uniform within the type) or the per-individual vectors passed to the simulation.
+scalars (uniform within the type) or the per-individual vectors passed to the simulation. Give exactly one of
+`mosquito_life_span` (every mosquito lives `mosquito_life_span + 1` steps) and `mosquito_survival` (age-specific
+survival per step, as in [`bite_steps_quad_decay`](@ref)). A mosquito is infected at an age drawn from the
+stable age distribution and takes an infectious meal every `gonotrophic_length` steps from the end of its
+extrinsic incubation for as long as it survives.
 
 Returns a `NamedTuple` with
-- `R_hv`: mosquitoes infected by one infectious bird;
+- `R_hv`: mosquitoes infected by one infectious bird of average weight;
 - `R_vh`: birds infected by one infected mosquito (averaged over its age at infection);
-- `R0 = R_hv * R_vh`: host-to-host basic reproduction number, which `bird_generations[2]` of a single-seed
-  simulation estimates; `R0_geometric = sqrt(R0)` is the per-generation (host→vector→host) convention;
+- `R0 = R_hv * R_vh`: host-to-host reproduction number of a bird **chosen uniformly at random**, which
+  `bird_generations[2]` of a single-seed simulation with uniform seeding estimates. With equal bird weights it
+  is the basic reproduction number; `R0_geometric = sqrt(R0)` is the per-generation (host→vector→host)
+  convention;
 - `spillover_human`, `spillover_horse`: humans/horses infected by the mosquitoes that one infectious bird infects;
 - `share_bird`, `share_human`, `share_horse`: proportion of bites landing on each host type;
-- `bites_per_mosquito_per_step`, `infectious_meals_per_infected_mosquito`.
+- `bites_per_mosquito_per_step`, `infectious_meals_per_infected_mosquito`;
+- `mosquito_mean_lifetime`: expected number of steps a mosquito is alive, counting the step it emerges
+  (`mosquito_life_span + 1` for a fixed life span, `1 / (1 - p)` for constant daily survival `p`);
+- `cv2_bird`: squared coefficient of variation of the bird weights across individuals (0 for a scalar weight);
+- `R0_heterogeneous = R0 * (1 + cv2_bird)`: the basic reproduction number when bird weights differ. A bird of
+  weight `w` is bitten, and so infects mosquitoes, in proportion to `w`, and an infectious mosquito's bites
+  land on birds in proportion to their weights, so the next-generation matrix has rank one and this is its
+  dominant eigenvalue. It is also the mean offspring of an index bird chosen in proportion to its weight,
+  and the growth factor per host generation in the early epidemic.
 
 Assumes `mosquito_incubation_time >= 1` (with no incubation a mosquito can transmit within the meal that
 infected it, which this calculation does not count).
@@ -724,8 +906,11 @@ infected it, which this calculation does not count).
 function r0_analytic(; n_birds::Int, n_mosquitoes::Int, n_humans::Int=0, n_horses::Int=0,
     bird_weight, human_weight=0.0, horse_weight=0.0,
     p_bird_to_mosquito::Real, p_mosquito_to_bird::Real, p_mosquito_to_human::Real=0.0, p_mosquito_to_horse::Real=0.0,
-    bird_infection_time::Int, mosquito_life_span::Int, mosquito_incubation_time::Int,
+    bird_infection_time::Int, mosquito_life_span::Union{Int, Nothing}=nothing,
+    mosquito_survival::Union{Nothing, AbstractVector{<:Real}}=nothing, mosquito_incubation_time::Int,
     gonotrophic_length::Int, p_extra_bite::Real=0.0)
+
+  l = survivorship(survival_schedule(mosquito_life_span, mosquito_survival))
 
   total_weight(w::Real, n::Int) = n > 0 ? Float64(w) * n : 0.0
   total_weight(w::AbstractVector, n::Int) = n > 0 ? Float64(sum(w)) : 0.0
@@ -746,20 +931,18 @@ function r0_analytic(; n_birds::Int, n_mosquitoes::Int, n_humans::Int=0, n_horse
   bites_on_bird = n_birds > 0 ? bites_per_step * share_b * n_mosquitoes / n_birds : 0.0
   R_hv = bird_infection_time * bites_on_bird * p_bird_to_mosquito
 
-  # a mosquito is infected on a feeding day at age a ~ Uniform(0..life_span); it feeds again at ages a + kL,
-  # is infectious once k*L >= incubation, and bites while its age is <= life_span
-  Λ = mosquito_life_span
+  # a mosquito is infected on a feeding day at an age drawn from the stable age distribution; it feeds again at
+  # ages a + kL and is infectious once k*L >= incubation, for as long as it survives (with a fixed life span:
+  # age uniform on 0..life_span, meals while the age is <= life_span)
   k_min = cld(mosquito_incubation_time, L)
-  meals = 0.0
-  for a in 0:Λ
-    meals += max(0, fld(Λ - a, L) - k_min + 1)
-  end
-  meals /= (Λ + 1)
+  meals = sum(infectious_meal_tails(l, L, k_min); init=0.0)
 
   R_vh = meals * bites_per_meal * share_b * p_mosquito_to_bird
   R0 = R_hv * R_vh
   spill_h = R_hv * meals * bites_per_meal * share_h * p_mosquito_to_human
   spill_o = R_hv * meals * bites_per_meal * share_o * p_mosquito_to_horse
+
+  cv2_b = n_birds > 0 ? weights_cv2(bird_weight) : 0.0
 
   return (
     R_hv = R_hv,
@@ -773,7 +956,249 @@ function r0_analytic(; n_birds::Int, n_mosquitoes::Int, n_humans::Int=0, n_horse
     share_horse = share_o,
     bites_per_mosquito_per_step = bites_per_step,
     infectious_meals_per_infected_mosquito = meals,
+    mosquito_mean_lifetime = sum(l),
+    cv2_bird = cv2_b,
+    R0_heterogeneous = R0 * (1 + cv2_b),
   )
+end
+
+# k distinct hosts drawn in proportion to their weights (sequentially, without replacement)
+function pick_weighted_distinct(w::AbstractVector{<:Real}, k::Integer)
+  hw = HostWeights(w, length(w), "host_weights")
+  npos = count(>(0), w)
+  k <= npos || throw(ArgumentError("cannot draw $(k) distinct hosts in proportion to exposure: only $(npos) have a positive weight"))
+  ids = Int[]
+  while length(ids) < k
+    i = pick_individual(hw)
+    i in ids || push!(ids, i)
+  end
+  return ids
+end
+
+export bite_steps_host_vector, r0_host_vector, p_major_host_vector
+
+"""
+    bite_steps_host_vector(n_steps, host_weights, n_mosquitoes; host_latent_time, host_infectious_time,
+        mosquito_incubation_time, mosquito_life_span=nothing, mosquito_survival=nothing, p_host_to_mosquito,
+        p_mosquito_to_host, gonotrophic_length=4, p_extra_bite=0.0, seeding=:uniform, n_seed=1, seed_ids=nothing,
+        transmission_log=nothing, network_edges=nothing, stop_when_extinct=(network_edges === nothing))
+
+Host–vector (bipartite) transmission, for example people and *Aedes* mosquitoes, with the biting and infection
+mechanics of [`bite_steps_quad_decay`](@ref). It calls that function with the hosts in the reservoir ("bird")
+slot and no dead-end hosts.
+
+- Each mosquito feeds once per `gonotrophic_length` steps, with a random phase. A meal is one bite plus, after
+  each bite, a further bite with probability `p_extra_bite`.
+- Every bite chooses its host independently, with probability proportional to `host_weights` (for example
+  each person's exposure), so unequal weights make the biting network heterogeneous.
+- A bite by an infectious mosquito on a susceptible host infects the host with probability
+  `p_mosquito_to_host`. A bite by a susceptible mosquito on an infectious host infects the mosquito with
+  probability `p_host_to_mosquito`.
+- Hosts are latent for `host_latent_time` steps (intrinsic incubation), then infectious for
+  `host_infectious_time` steps, then immune. Mosquitoes are latent for `mosquito_incubation_time` steps
+  (extrinsic incubation), then infectious until they die. Dead mosquitoes are replaced by susceptible
+  newborns. Give exactly one of:
+  - `mosquito_life_span`: every mosquito lives `mosquito_life_span + 1` steps;
+  - `mosquito_survival`: the probability of surviving each step, by age. `mosquito_survival[a + 1]` applies at
+    age `a`, and its last entry (below 1) to every later age; `[p]` is constant daily survival `p`. See
+    [`bite_steps_quad_decay`](@ref).
+- Index cases are infectious from step 2 for the full infectious period. They are chosen in one of three ways:
+  - `seeding=:uniform` draws `n_seed` of them uniformly at random (an imported case is a random resident);
+  - `seeding=:exposure` draws them in proportion to `host_weights`;
+  - `seed_ids` sets them directly.
+
+With `stop_when_extinct=true` (the default unless `network_edges` is given) a run stops as soon as nothing is
+infected, and the rest of the time series is filled in. The result is the same as that of the full run.
+
+## Returns
+A `NamedTuple` with
+- `n_host_infected`, `n_host_recovered`, `n_mosquito_infected`: counts per step (infected = latent +
+  infectious);
+- `final_size`: hosts ever infected, index cases included;
+- `host_generations`, `mosquito_generations`: infections by transmission generation, where `v[g + 1]` is
+  generation `g`. Index hosts are generation 0; a mosquito infected by a generation-`g` host is generation `g`;
+  a host infected by that mosquito is generation `g + 1`. With one index case, `host_generations[2]` is its
+  realised host-to-host reproduction number;
+- `seed_ids`: the index hosts;
+- `extinction_step`: the first step with nothing infected (0 if transmission was still going on at
+  `n_steps`);
+- `mosq_ever_total`, `mosq_individuals_total`: as in [`bite_steps_quad_decay`](@ref).
+
+`transmission_log` and `network_edges` work as in [`bite_steps_quad_decay`](@ref), with hosts recorded as
+`:bird`. See [`r0_host_vector`](@ref) and [`p_major_host_vector`](@ref) for the matching analytic results.
+"""
+function bite_steps_host_vector(n_steps::Integer, host_weights::AbstractVector{<:Real}, n_mosquitoes::Integer;
+    host_latent_time::Integer, host_infectious_time::Integer, mosquito_incubation_time::Integer,
+    mosquito_life_span::Union{Integer, Nothing}=nothing,
+    mosquito_survival::Union{Nothing, AbstractVector{<:Real}}=nothing,
+    p_host_to_mosquito::Real, p_mosquito_to_host::Real,
+    gonotrophic_length::Integer=4, p_extra_bite::Real=0.0, seeding::Symbol=:uniform, n_seed::Integer=1,
+    seed_ids::Union{Nothing, AbstractVector{<:Integer}}=nothing,
+    transmission_log::Union{Nothing, Vector{TransmissionEvent}}=nothing,
+    network_edges::Union{Nothing, Vector{BiteEdge}}=nothing,
+    stop_when_extinct::Bool=(network_edges === nothing))
+
+  sched = survival_schedule(mosquito_life_span, mosquito_survival)   # exactly one of the two
+  # a fixed life span keeps the deterministic ageing of earlier versions (same results for the same seed)
+  surv = mosquito_survival === nothing ? nothing : sched
+  n_hosts = length(host_weights)
+  n_hosts >= 1 || throw(ArgumentError("host_weights is empty"))
+  ids = if seed_ids !== nothing
+    collect(Int, seed_ids)
+  elseif seeding === :uniform
+    1 <= n_seed <= n_hosts || throw(ArgumentError("n_seed must be between 1 and the number of hosts"))
+    Random.randperm(n_hosts)[1:n_seed]
+  elseif seeding === :exposure
+    pick_weighted_distinct(host_weights, n_seed)
+  else
+    throw(ArgumentError("seeding must be :uniform or :exposure"))
+  end
+
+  o = bite_steps_quad_decay(Int(n_steps), n_hosts, Int(n_mosquitoes), 0, 0,
+    Int(host_infectious_time), 0, 0, mosquito_life_span === nothing ? 0 : Int(mosquito_life_span),
+    Vector{Float64}(host_weights), Float64[], Float64[], Float64[],
+    Float64(p_host_to_mosquito), Float64(p_mosquito_to_host), 0.0, 0.0;
+    seed_bird_ids=ids, gonotrophic_length=Int(gonotrophic_length), p_extra_bite=Float64(p_extra_bite),
+    bird_incubation_time=Int(host_latent_time), mosquito_incubation_time=Int(mosquito_incubation_time),
+    stop_when_extinct=stop_when_extinct, transmission_log=transmission_log, network_edges=network_edges,
+    mosquito_survival=surv)
+
+  return (
+    n_host_infected = o.n_bird_infections,
+    n_host_recovered = o.n_bird_recovered,
+    n_mosquito_infected = o.n_mosquito_infections,
+    final_size = o.n_bird_recovered[end] + o.n_bird_infections[end],
+    host_generations = o.bird_generations,
+    mosquito_generations = o.mosquito_generations,
+    seed_ids = ids,
+    extinction_step = o.extinction_step,
+    mosq_ever_total = o.mosq_ever_total,
+    mosq_individuals_total = o.mosq_individuals_total,
+  )
+end
+
+"""
+    r0_host_vector(host_weights, n_mosquitoes; host_infectious_time, mosquito_life_span=nothing,
+        mosquito_survival=nothing, mosquito_incubation_time, p_host_to_mosquito, p_mosquito_to_host,
+        gonotrophic_length=4, p_extra_bite=0.0)
+
+[`r0_analytic`](@ref) for [`bite_steps_host_vector`](@ref). Give exactly one of `mosquito_life_span` and
+`mosquito_survival`. Returns a `NamedTuple` with
+- `R_hv`: mosquitoes infected by an infectious host of average weight;
+- `R_vh`: hosts infected by one infected mosquito;
+- `R0 = R_hv * R_vh`: mean host-to-host offspring of an index host drawn uniformly at random;
+- `cv2`: squared coefficient of variation of the host weights;
+- `R0_heterogeneous = R0 * (1 + cv2)`: the basic reproduction number (dominant eigenvalue of the
+  next-generation matrix), equal to the mean offspring of an index host drawn in proportion to its weight;
+- `bites_per_mosquito_per_step`, `bites_per_host_per_step`, `infectious_meals_per_infected_mosquito`,
+  `mosquito_mean_lifetime` (steps alive, counting the step of emergence).
+
+Requires `mosquito_incubation_time >= 1`.
+"""
+function r0_host_vector(host_weights::AbstractVector{<:Real}, n_mosquitoes::Integer; host_infectious_time::Integer,
+    mosquito_life_span::Union{Integer, Nothing}=nothing,
+    mosquito_survival::Union{Nothing, AbstractVector{<:Real}}=nothing, mosquito_incubation_time::Integer,
+    p_host_to_mosquito::Real, p_mosquito_to_host::Real, gonotrophic_length::Integer=4, p_extra_bite::Real=0.0)
+
+  mosquito_incubation_time >= 1 || throw(ArgumentError("the analytic results need mosquito_incubation_time >= 1"))
+  isempty(host_weights) && throw(ArgumentError("host_weights is empty"))
+  a = r0_analytic(; n_birds=length(host_weights), n_mosquitoes=Int(n_mosquitoes), bird_weight=host_weights,
+    p_bird_to_mosquito=p_host_to_mosquito, p_mosquito_to_bird=p_mosquito_to_host,
+    bird_infection_time=Int(host_infectious_time),
+    mosquito_life_span=(mosquito_life_span === nothing ? nothing : Int(mosquito_life_span)),
+    mosquito_survival=mosquito_survival,
+    mosquito_incubation_time=Int(mosquito_incubation_time), gonotrophic_length=Int(gonotrophic_length),
+    p_extra_bite=p_extra_bite)
+  return (
+    R_hv = a.R_hv,
+    R_vh = a.R_vh,
+    R0 = a.R0,
+    cv2 = a.cv2_bird,
+    R0_heterogeneous = a.R0_heterogeneous,
+    bites_per_mosquito_per_step = a.bites_per_mosquito_per_step,
+    bites_per_host_per_step = a.bites_per_mosquito_per_step * n_mosquitoes / length(host_weights),
+    infectious_meals_per_infected_mosquito = a.infectious_meals_per_infected_mosquito,
+    mosquito_mean_lifetime = a.mosquito_mean_lifetime,
+  )
+end
+
+"""
+    p_major_host_vector(host_weights, n_mosquitoes; host_infectious_time, mosquito_life_span=nothing,
+        mosquito_survival=nothing, mosquito_incubation_time, p_host_to_mosquito, p_mosquito_to_host,
+        gonotrophic_length=4, p_extra_bite=0.0, tol=1e-12, maxiter=1_000_000)
+
+Probability that a single introduction starts a major outbreak in [`bite_steps_host_vector`](@ref). Give exactly
+one of `mosquito_life_span` and `mosquito_survival`. It comes from the branching process that approximates the
+early epidemic, while everyone is still susceptible:
+
+- an infectious host of weight `w` infects a Poisson number of mosquitoes with mean
+  `R_hv * w / mean(host_weights)`;
+- a mosquito is infected at an age drawn from the stable age distribution (uniform on `0:mosquito_life_span`
+  for a fixed life span) and takes `K` infectious meals: those at least `mosquito_incubation_time` steps after
+  the infecting meal that it lives to take. With `mosquito_survival`, `K` is random even given the age;
+- each meal is a geometric number of bites (mean `1 / (1 - p_extra_bite)`). Each bite lands on host `j` with
+  probability proportional to its weight and infects that host with probability `p_mosquito_to_host`.
+
+Returns `(uniform, exposure, mosquito)`, the outbreak probability after three kinds of introduction:
+- an index host drawn uniformly at random;
+- an index host drawn in proportion to its weight;
+- a single newly infected mosquito.
+
+The extinction probabilities are the smallest fixed point of the offspring generating functions, found by
+iterating from zero. Near the threshold, convergence is slow.
+"""
+function p_major_host_vector(host_weights::AbstractVector{<:Real}, n_mosquitoes::Integer; host_infectious_time::Integer,
+    mosquito_life_span::Union{Integer, Nothing}=nothing,
+    mosquito_survival::Union{Nothing, AbstractVector{<:Real}}=nothing, mosquito_incubation_time::Integer,
+    p_host_to_mosquito::Real, p_mosquito_to_host::Real, gonotrophic_length::Integer=4, p_extra_bite::Real=0.0,
+    tol::Real=1e-12, maxiter::Integer=1_000_000)
+
+  r = r0_host_vector(host_weights, n_mosquitoes; host_infectious_time, mosquito_life_span, mosquito_survival,
+    mosquito_incubation_time, p_host_to_mosquito, p_mosquito_to_host, gonotrophic_length, p_extra_bite)
+  n = length(host_weights)
+  W = Float64(sum(host_weights))
+  W > 0 || return (uniform = 0.0, exposure = 0.0, mosquito = 0.0)
+
+  # group hosts with equal weights (e.g. everyone in a census section)
+  vals = Float64[]
+  cnts = Int[]
+  for x in sort(Vector{Float64}(host_weights))
+    if !isempty(vals) && vals[end] == x
+      cnts[end] += 1
+    else
+      push!(vals, x)
+      push!(cnts, 1)
+    end
+  end
+  share_hosts = cnts ./ n               # P(a random host has this weight)
+  share_bites = cnts .* vals ./ W       # P(a bite lands on a host with this weight)
+  λ = r.R_hv .* vals ./ (W / n)         # mean mosquitoes infected by such a host
+
+  L = Int(gonotrophic_length)
+  k_min = cld(Int(mosquito_incubation_time), L)
+  # distribution of infectious meals over mosquitoes: pK[j + 1] = P(K = j), from the tails P(K >= j)
+  tails = infectious_meal_tails(survivorship(survival_schedule(mosquito_life_span, mosquito_survival)), L, k_min)
+  J = length(tails)
+  pK = zeros(J + 1)
+  pK[1] = 1 - (J > 0 ? tails[1] : 0.0)
+  for j in 1:J
+    pK[j + 1] = tails[j] - (j < J ? tails[j + 1] : 0.0)
+  end
+  q = Float64(p_extra_bite)
+  pgf_meal(z) = (1 - q) * z / (1 - q * z)               # bites per meal: geometric on 1, 2, ...
+
+  Q = zeros(length(vals))   # extinction probability of the chain started by an infected host of each weight
+  S = 0.0                   # ... by a newly infected mosquito
+  for it in 1:maxiter
+    θ = 1 - p_mosquito_to_host * (1 - sum(share_bites .* Q))   # one bite does not lead to a lasting chain
+    S_new = evalpoly(pgf_meal(θ), pK)                          # E[pgf_meal(θ)^K]
+    Q_new = exp.(-λ .* (1 - S_new))
+    converged = abs(S_new - S) < tol && maximum(abs.(Q_new .- Q)) < tol
+    S, Q = S_new, Q_new
+    converged && break
+    it == maxiter && @warn "p_major_host_vector did not converge in $(maxiter) iterations (R0 near 1?)"
+  end
+  return (uniform = 1 - sum(share_hosts .* Q), exposure = 1 - sum(share_bites .* Q), mosquito = 1 - S)
 end
 
 export distribute_bite_probabilities
