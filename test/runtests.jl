@@ -316,26 +316,28 @@ import Random, Distributions, Statistics
         @test res.human_generations[1] == 1
         @test sum(res.human_generations) == res.n_human_infections[end] + res.n_human_recovered[end]
         @test length(res.n_human_infections) == 200
-        @test_throws ArgumentError bite_steps_tracked(10, n_h, n_m, 3, 20, hp, mp, 0.1; seed=:nope)
+        @test_throws ArgumentError bite_steps_tracked(10, n_h, n_m, 3, 20, hp, mp, 0.1; seeding=:nope)
 
-        # degree-biased seeding picks better-connected index cases
+        # exposure-weighted seeding picks better-connected index cases
         idx_u = [bite_steps_tracked(2, n_h, n_m, 3, 20, hp, mp, 0.1).index_human_prob for _ in 1:4000]
-        idx_d = [bite_steps_tracked(2, n_h, n_m, 3, 20, hp, mp, 0.1; seed=:degree).index_human_prob for _ in 1:4000]
+        idx_e = [bite_steps_tracked(2, n_h, n_m, 3, 20, hp, mp, 0.1; seeding=:exposure).index_human_prob for _ in 1:4000]
         @test isapprox(Statistics.mean(idx_u), Statistics.mean(hp); rtol=0.1)
-        @test isapprox(Statistics.mean(idx_d), sum(abs2, hp) / sum(hp); rtol=0.1)
+        @test isapprox(Statistics.mean(idx_e), sum(abs2, hp) / sum(hp); rtol=0.1)
 
         # analytic expectation agrees with realised generation-1 counts (large, sparse population: little saturation)
         Random.seed!(7)
         n_h, n_m = 2000, 4000
         hp, mp = distribute_bite_probabilities(Distributions.Uniform(0.5, 1.5), 0.001:0.001, n_h, n_m, 4000.0)
         ana = r0_analytic_bipartite(hp, mp; transmission_prob=0.2, human_infection_time=3, mosquito_life_span=20)
-        gen1(seed) = Statistics.mean(begin
-            r = bite_steps_tracked(40, n_h, n_m, 3, 20, hp, mp, 0.2; seed=seed)
+        gen1(s) = Statistics.mean(begin
+            r = bite_steps_tracked(40, n_h, n_m, 3, 20, hp, mp, 0.2; seeding=s)
             length(r.human_generations) > 1 ? r.human_generations[2] : 0
         end for _ in 1:3000)
         @test isapprox(gen1(:uniform), ana.R0_uniform; rtol=0.12)
-        @test isapprox(gen1(:degree), ana.R0_degree; rtol=0.12)
-        @test ana.R0_degree > ana.R0_uniform
+        @test isapprox(gen1(:exposure), ana.R0; rtol=0.12)
+        @test ana.R0 > ana.R0_uniform
+        @test ana.R0 ≈ ana.R0_uniform * (1 + ana.cv2)
+        @test ana.cv2 ≈ Statistics.var(hp; corrected=false) / Statistics.mean(hp)^2
     end
 
 end

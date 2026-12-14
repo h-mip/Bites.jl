@@ -779,7 +779,7 @@ end
 export bite_steps_tracked, r0_analytic_bipartite
 """
     bite_steps_tracked(n_steps, n_humans, n_mosquitoes, human_infection_time, mosquito_life_span,
-                       human_probs, mosquito_probs, transmission_prob; seed=:uniform)
+                       human_probs, mosquito_probs, transmission_prob; seeding=:uniform)
 
 Same mechanics as [`bite_steps`](@ref) (bipartite human–mosquito network, one seeded human, no incubation,
 mosquitoes infectious until they die and are replaced), with two additions:
@@ -787,7 +787,7 @@ mosquitoes infectious until they die and are replaced), with two additions:
 - every infection records its transmission generation (the index human is generation 0; a mosquito inherits the
   generation of the human that infected it; a human infected by that mosquito is one generation later), so
   `human_generations[2]` is the realised host-to-host reproduction number of the index case;
-- `seed` chooses the index human: `:uniform` (every human equally likely, as in `bite_steps`) or `:degree`
+- `seeding` chooses the index human: `:uniform` (every human equally likely, as in `bite_steps`) or `:exposure`
   (probability proportional to `human_probs`, i.e. the index case is reached the way infection arrives along a
   bite).
 
@@ -800,9 +800,9 @@ Returns a `NamedTuple` with `n_mosquito_infections`, `n_human_infections`, `n_hu
 
 Note that, as in `bite_steps`, a human is infectious during `human_infection_time - 1` biting steps.
 """
-function bite_steps_tracked(n_steps::Int64, n_humans::Int64, n_mosquitoes::Int64, human_infection_time::Int64, mosquito_life_span::Int64, human_probs::Array{Float64, 1}, mosquito_probs::Array{Float64, 1}, transmission_prob::Float64; seed::Symbol=:uniform)
+function bite_steps_tracked(n_steps::Int64, n_humans::Int64, n_mosquitoes::Int64, human_infection_time::Int64, mosquito_life_span::Int64, human_probs::Array{Float64, 1}, mosquito_probs::Array{Float64, 1}, transmission_prob::Float64; seeding::Symbol=:uniform)
 
-  seed in (:uniform, :degree) || throw(ArgumentError("seed must be :uniform or :degree, got :$seed"))
+  seeding in (:uniform, :exposure) || throw(ArgumentError("seeding must be :uniform or :exposure, got :$seeding"))
 
   status_humans = zeros(Int, n_humans)          # 0 susceptible, >0 infected (steps since infection), <0 recovered
   infected_mosquitoes = falses(n_mosquitoes)
@@ -814,7 +814,7 @@ function bite_steps_tracked(n_steps::Int64, n_humans::Int64, n_mosquitoes::Int64
 
   age_mosquitoes = Random.rand(Distributions.DiscreteUniform(0, mosquito_life_span), n_mosquitoes)
 
-  index_human = if seed === :degree && sum(human_probs) > 0
+  index_human = if seeding === :exposure && sum(human_probs) > 0
     Random.rand(Distributions.Categorical(human_probs ./ sum(human_probs)))
   else
     Random.rand(1:n_humans)
@@ -914,13 +914,13 @@ susceptible population, following the discrete-step mechanics (a human is infect
 `(mosquito_life_span + 2) / 2` further steps on average, including the step in which it was infected).
 
 Returns a `NamedTuple` with
-- `R0_uniform`: humans infected, via mosquitoes, by an index human chosen uniformly at random
-  (what `human_generations[2]` estimates with `seed = :uniform`);
-- `R0_degree`: the same for an index human chosen with probability proportional to its bite probability
-  (`seed = :degree`); this is the classical next-generation value, larger than `R0_uniform` by the factor
-  `mean(p^2) / mean(p)^2` of the human bite probabilities;
-- `R_hv_uniform`, `R_hv_degree`: mosquitoes infected by such an index human;
-- `heterogeneity_factor = mean(p^2) / mean(p)^2`.
+- `R_hv`: mosquitoes infected by an index human of average bite probability;
+- `R0 = R0_uniform * (1 + cv2)`: the basic reproduction number (dominant eigenvalue of the next-generation
+  matrix), equal to the mean number of humans infected, via mosquitoes, by an index human chosen with
+  probability proportional to its bite probability (what `human_generations[2]` estimates with
+  `seeding = :exposure`);
+- `R0_uniform`: the same for an index human chosen uniformly at random (`seeding = :uniform`);
+- `cv2 = mean(p^2) / mean(p)^2 - 1`: squared coefficient of variation of the human bite probabilities.
 
 Linear in the per-step probabilities (no saturation), so it is an upper bound that is tight when individual
 per-step infection probabilities are small.
@@ -932,15 +932,14 @@ function r0_analytic_bipartite(human_probs::AbstractVector{<:Real}, mosquito_pro
   T_h = max(human_infection_time - 1, 0)
   D_m = (mosquito_life_span + 2) / 2
   p_uniform = n_h > 0 ? Sp / n_h : 0.0
-  p_degree = Sp > 0 ? Sp2 / Sp : 0.0
+  p_exposure = Sp > 0 ? Sp2 / Sp : 0.0    # mean bite probability of an index human drawn in proportion to it
   # index human with bite probability p infects T_h * tp * p * q_j of mosquito j, which then infects D_m * tp * q_j * Sp humans
   host_to_host(p) = T_h * D_m * transmission_prob^2 * p * Sq2 * Sp
   return (
+    R_hv = T_h * transmission_prob * p_uniform * Sq,
+    R0 = host_to_host(p_exposure),
     R0_uniform = host_to_host(p_uniform),
-    R0_degree = host_to_host(p_degree),
-    R_hv_uniform = T_h * transmission_prob * p_uniform * Sq,
-    R_hv_degree = T_h * transmission_prob * p_degree * Sq,
-    heterogeneity_factor = p_uniform > 0 ? p_degree / p_uniform : NaN,
+    cv2 = p_uniform > 0 ? p_exposure / p_uniform - 1 : NaN,
   )
 end
 
