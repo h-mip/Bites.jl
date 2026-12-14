@@ -37,9 +37,11 @@
   the extinction step.
 - `r0_host_vector` and `p_major_host_vector`: R0 and the branching-process probability of a major outbreak for
   `bite_steps_host_vector`, after a uniform or an exposure-weighted introduction.
-- `r0_analytic` also returns `cv2_bird` and `R0_heterogeneous = R0 * (1 + cv2_bird)`, the basic
-  reproduction number when bird weights differ. Its `R0` field is the mean offspring of an index bird drawn
-  uniformly at random.
+- `r0_analytic` also returns `cv2_bird` and `R0_uniform`. `R0` is the basic reproduction number: the dominant
+  eigenvalue of the next-generation matrix, `R0_uniform * (1 + cv2_bird)`, which is also the mean offspring of
+  an index bird drawn in proportion to its weight. `R0_uniform = R_hv * R_vh` is the mean offspring of an index
+  bird drawn uniformly at random; the two are equal when all birds have the same weight.
+  `R0_geometric = sqrt(R0)`.
 - `bite_steps_quad_decay` keywords:
   - `seed_bird_ids` chooses the index birds;
   - `stop_when_extinct` ends a run once nothing is infected, with the same result as the full run.

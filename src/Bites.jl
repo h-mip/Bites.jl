@@ -562,7 +562,8 @@ A `NamedTuple`; the first eight fields are, in order, the values returned by ear
   infected by a generation-`g` bird is generation `g`; a host infected by a generation-`g` mosquito is
   generation `g + 1`. With one seeded bird, `bird_generations[2]` is the realised host-to-host reproduction
   number of the index case and `mosquito_generations[1]` the number of mosquitoes it infected; averaged over
-  replicates these estimate `R0` and `R_hv` of [`r0_analytic`](@ref);
+  replicates these estimate `R0_uniform` and `R_hv` of [`r0_analytic`](@ref) (with equal bird weights
+  `R0_uniform` is `R0`);
 - `mosq_individuals_total`: mosquito individuals that lived during the run (initial population plus
   replacements), the denominator for a per-individual mosquito attack rate;
 - `extinction_step`: the first step at which nothing was infected any more (0 if transmission was still going
@@ -884,21 +885,22 @@ extrinsic incubation for as long as it survives.
 Returns a `NamedTuple` with
 - `R_hv`: mosquitoes infected by one infectious bird of average weight;
 - `R_vh`: birds infected by one infected mosquito (averaged over its age at infection);
-- `R0 = R_hv * R_vh`: host-to-host reproduction number of a bird **chosen uniformly at random**, which
-  `bird_generations[2]` of a single-seed simulation with uniform seeding estimates. With equal bird weights it
-  is the basic reproduction number; `R0_geometric = sqrt(R0)` is the per-generation (host→vector→host)
-  convention;
-- `spillover_human`, `spillover_horse`: humans/horses infected by the mosquitoes that one infectious bird infects;
+- `R0 = R0_uniform * (1 + cv2_bird)`: the basic reproduction number, host to host (bird → mosquito → bird). A
+  bird of weight `w` is bitten, and so infects mosquitoes, in proportion to `w`, and an infectious mosquito's
+  bites land on birds in proportion to their weights, so the next-generation matrix has rank one and `R0` is
+  its dominant eigenvalue. It is also the mean offspring of an index bird chosen in proportion to its weight,
+  and the growth factor per host generation in the early epidemic. `R0_geometric = sqrt(R0)` is the
+  per-generation (host→vector→host) convention;
+- `R0_uniform = R_hv * R_vh`: mean host-to-host offspring of an index bird **chosen uniformly at random**,
+  which `bird_generations[2]` of a single-seed simulation with uniform seeding estimates. It equals `R0` when
+  all birds have the same weight;
+- `spillover_human`, `spillover_horse`: humans/horses infected by the mosquitoes that one infectious bird of
+  average weight infects;
 - `share_bird`, `share_human`, `share_horse`: proportion of bites landing on each host type;
 - `bites_per_mosquito_per_step`, `infectious_meals_per_infected_mosquito`;
 - `mosquito_mean_lifetime`: expected number of steps a mosquito is alive, counting the step it emerges
   (`mosquito_life_span + 1` for a fixed life span, `1 / (1 - p)` for constant daily survival `p`);
-- `cv2_bird`: squared coefficient of variation of the bird weights across individuals (0 for a scalar weight);
-- `R0_heterogeneous = R0 * (1 + cv2_bird)`: the basic reproduction number when bird weights differ. A bird of
-  weight `w` is bitten, and so infects mosquitoes, in proportion to `w`, and an infectious mosquito's bites
-  land on birds in proportion to their weights, so the next-generation matrix has rank one and this is its
-  dominant eigenvalue. It is also the mean offspring of an index bird chosen in proportion to its weight,
-  and the growth factor per host generation in the early epidemic.
+- `cv2_bird`: squared coefficient of variation of the bird weights across individuals (0 for a scalar weight).
 
 Assumes `mosquito_incubation_time >= 1` (with no incubation a mosquito can transmit within the meal that
 infected it, which this calculation does not count).
@@ -938,11 +940,14 @@ function r0_analytic(; n_birds::Int, n_mosquitoes::Int, n_humans::Int=0, n_horse
   meals = sum(infectious_meal_tails(l, L, k_min); init=0.0)
 
   R_vh = meals * bites_per_meal * share_b * p_mosquito_to_bird
-  R0 = R_hv * R_vh
   spill_h = R_hv * meals * bites_per_meal * share_h * p_mosquito_to_human
   spill_o = R_hv * meals * bites_per_meal * share_o * p_mosquito_to_horse
 
+  # bites land on birds in proportion to their weights, so the next-generation matrix has rank one and its
+  # dominant eigenvalue is the uniform-index value times 1 + CV^2 of the weights
   cv2_b = n_birds > 0 ? weights_cv2(bird_weight) : 0.0
+  R0_uniform = R_hv * R_vh
+  R0 = R0_uniform * (1 + cv2_b)
 
   return (
     R_hv = R_hv,
@@ -958,7 +963,7 @@ function r0_analytic(; n_birds::Int, n_mosquitoes::Int, n_humans::Int=0, n_horse
     infectious_meals_per_infected_mosquito = meals,
     mosquito_mean_lifetime = sum(l),
     cv2_bird = cv2_b,
-    R0_heterogeneous = R0 * (1 + cv2_b),
+    R0_uniform = R0_uniform,
   )
 end
 
@@ -1086,10 +1091,10 @@ end
 `mosquito_survival`. Returns a `NamedTuple` with
 - `R_hv`: mosquitoes infected by an infectious host of average weight;
 - `R_vh`: hosts infected by one infected mosquito;
-- `R0 = R_hv * R_vh`: mean host-to-host offspring of an index host drawn uniformly at random;
+- `R0 = R0_uniform * (1 + cv2)`: the basic reproduction number (dominant eigenvalue of the next-generation
+  matrix), equal to the mean offspring of an index host drawn in proportion to its weight;
+- `R0_uniform = R_hv * R_vh`: mean host-to-host offspring of an index host drawn uniformly at random;
 - `cv2`: squared coefficient of variation of the host weights;
-- `R0_heterogeneous = R0 * (1 + cv2)`: the basic reproduction number (dominant eigenvalue of the
-  next-generation matrix), equal to the mean offspring of an index host drawn in proportion to its weight;
 - `bites_per_mosquito_per_step`, `bites_per_host_per_step`, `infectious_meals_per_infected_mosquito`,
   `mosquito_mean_lifetime` (steps alive, counting the step of emergence).
 
@@ -1113,8 +1118,8 @@ function r0_host_vector(host_weights::AbstractVector{<:Real}, n_mosquitoes::Inte
     R_hv = a.R_hv,
     R_vh = a.R_vh,
     R0 = a.R0,
+    R0_uniform = a.R0_uniform,
     cv2 = a.cv2_bird,
-    R0_heterogeneous = a.R0_heterogeneous,
     bites_per_mosquito_per_step = a.bites_per_mosquito_per_step,
     bites_per_host_per_step = a.bites_per_mosquito_per_step * n_mosquitoes / length(host_weights),
     infectious_meals_per_infected_mosquito = a.infectious_meals_per_infected_mosquito,

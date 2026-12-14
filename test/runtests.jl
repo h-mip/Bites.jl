@@ -303,11 +303,12 @@ import Random, Distributions, Statistics
       end
       se(x) = Statistics.std(x) / sqrt(length(x))
       @test abs(Statistics.mean(g0_mosq) - ana.R_hv) < 4 * se(g0_mosq) + 0.05
-      @test abs(Statistics.mean(g1_birds) - ana.R0) < 4 * se(g1_birds) + 0.1
+      @test abs(Statistics.mean(g1_birds) - ana.R0_uniform) < 4 * se(g1_birds) + 0.1
       @test abs(Statistics.mean(g1_humans) - ana.spillover_human) < 4 * se(g1_humans) + 0.1
       # equal weights: no heterogeneity correction
       @test ana.cv2_bird == 0.0
-      @test ana.R0_heterogeneous == ana.R0
+      @test ana.R0 == ana.R0_uniform
+      @test ana.R0_geometric == sqrt(ana.R0)
     end
 
     @testset "bite_steps_quad_decay: chosen index cases and early stop" begin
@@ -359,13 +360,13 @@ import Random, Distributions, Statistics
       w = vcat(fill(1.0, 16_000), fill(9.0, 4_000))
       ana = r0_host_vector(w, M; p...)
       @test isapprox(ana.cv2, 17 / 2.6^2 - 1)
-      @test isapprox(ana.R0_heterogeneous, ana.R0 * (1 + ana.cv2))
+      @test isapprox(ana.R0, ana.R0_uniform * (1 + ana.cv2))
       @test isapprox(ana.bites_per_host_per_step, ana.bites_per_mosquito_per_step * M / N)
       hom = r0_host_vector(fill(2.6, N), M; p...)
-      @test isapprox(hom.R0, ana.R0)                  # the mean offspring of a random host ignores the spread
-      @test hom.R0_heterogeneous == hom.R0
+      @test isapprox(hom.R0_uniform, ana.R0_uniform)  # the mean offspring of a random host ignores the spread
+      @test hom.R0 == hom.R0_uniform
 
-      # index case drawn uniformly: mean offspring R0; drawn in proportion to exposure: R0 * (1 + cv2)
+      # index case drawn uniformly: mean offspring R0_uniform; drawn in proportion to exposure: R0 = R0_uniform * (1 + cv2)
       nreps = 500
       g_unif = zeros(nreps)
       g_expo = zeros(nreps)
@@ -376,8 +377,8 @@ import Random, Distributions, Statistics
         Random.seed!(9000 + r)
         g_expo[r] = gen1(bite_steps_host_vector(40, w, M; p..., host_latent_time=1, seeding=:exposure))
       end
-      @test abs(Statistics.mean(g_unif) - ana.R0) < 4 * se(g_unif) + 0.05
-      @test abs(Statistics.mean(g_expo) - ana.R0_heterogeneous) < 4 * se(g_expo) + 0.1
+      @test abs(Statistics.mean(g_unif) - ana.R0_uniform) < 4 * se(g_unif) + 0.05
+      @test abs(Statistics.mean(g_expo) - ana.R0) < 4 * se(g_expo) + 0.1
       @test Statistics.mean(g_expo) - Statistics.mean(g_unif) > 4 * hypot(se(g_unif), se(g_expo))
 
       # seeding options
@@ -490,7 +491,7 @@ import Random, Distributions, Statistics
         o = bite_steps_host_vector(80, fill(1.0, N), N; base..., mosquito_survival=gomp, host_latent_time=1)
         g1[r] = length(o.host_generations) >= 2 ? o.host_generations[2] : 0
       end
-      @test abs(Statistics.mean(g1) - ana.R0) < 4 * se(g1) + 0.05
+      @test abs(Statistics.mean(g1) - ana.R0_uniform) < 4 * se(g1) + 0.05
 
       # outbreak probability: branching process against simulation, both seedings
       # (R0 of a random host about 1.3, heterogeneous R0 about 3.2)

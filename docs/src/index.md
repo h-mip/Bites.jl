@@ -96,18 +96,18 @@ p = (host_infectious_time=5, mosquito_life_span=20, mosquito_incubation_time=8,
 out = bite_steps_host_vector(365, w, 20_000; p..., host_latent_time=5, seeding=:uniform)
 out.final_size, out.host_generations[2]       # hosts ever infected; offspring of the index case
 
-r0_host_vector(w, 20_000; p...)               # R0 of a random host, cv2, R0_heterogeneous = R0 * (1 + cv2)
+r0_host_vector(w, 20_000; p...)               # R0, R0_uniform (index host drawn at random) and cv2
 p_major_host_vector(w, 20_000; p...)          # outbreak probability after a uniform or exposure-weighted introduction
 ```
 
-With unequal weights the basic reproduction number is `R0_heterogeneous = R0 * (1 + cv2)`, where `cv2` is the squared coefficient of variation of the weights. `R0` itself is only the mean offspring of an index case drawn uniformly at random.
+`R0` is the basic reproduction number: the dominant eigenvalue of the next-generation matrix, and the mean offspring of an index case drawn in proportion to exposure. With unequal weights it is `R0_uniform * (1 + cv2)`, where `R0_uniform` is the mean offspring of an index case drawn uniformly at random and `cv2` is the squared coefficient of variation of the weights.
 
 Mosquito survival can depend on age. Instead of `mosquito_life_span`, pass `mosquito_survival`, the probability of surviving each step by age: `mosquito_survival[a + 1]` applies at age `a`, and the last entry, which must be below 1, to every later age. `[0.9]` is constant daily survival of 0.9. A schedule with senescence, for example from a Gompertz hazard `α * exp(β * a)`, is `[exp(-α * (exp(β * (a + 1)) - exp(β * a)) / β) for a in 0:60]`. Initial ages are drawn from the stable age distribution, and `r0_host_vector` and `p_major_host_vector` take the same keyword.
 
 ## Probability generation and R₀
 
 - `distribute_bite_probabilities(D1, D2, N1, N2, expected_bites)` draws human/mosquito bite propensities from distributions in `Distributions.jl` and scales them to a target number of expected bites.
-- `r0_analytic(; ...)` gives the expected `R_hv`, `R_vh`, `R0` and spillover per index bird for `bite_steps_quad_decay` in a fully susceptible population, following the simulation's discrete-step mechanics. With unequal bird weights it also gives `R0_heterogeneous`.
+- `r0_analytic(; ...)` gives the expected `R_hv`, `R_vh`, `R0` and spillover per index bird for `bite_steps_quad_decay` in a fully susceptible population, following the simulation's discrete-step mechanics. `R0` is the basic reproduction number; `R0_uniform`, the mean offspring of an index bird drawn uniformly at random, is smaller when bird weights differ.
 - `r0_host_vector` and `p_major_host_vector` do the same for `bite_steps_host_vector`. The second also gives the branching-process probability of a major outbreak.
 - `calculate_r0` is deprecated: it does not compute a reproduction number (see its docstring).
 
