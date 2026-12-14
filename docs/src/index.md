@@ -6,7 +6,7 @@ CurrentModule = Bites
 
 [![DOI](https://zenodo.org/badge/398859191.svg)](https://doi.org/10.5281/zenodo.18088794)
 
-Bites is a Julia package for analyzing mosquito-host biting networks. In addition to bipartite mosquito-host models, Bites now supports quadripartite simulations with birds, mosquitoes, humans, and horses, suitable for West Nile Virus (WNV) transmission modeling. The package includes features for simulating incubation periods, customizing mosquito->human targeting weights, and an optional bite-decay variant that reduces a mosquito’s chance of additional bites within a gonotrophic cycle across all host types.
+Bites is a Julia package for analyzing mosquito-host biting networks. It simulates host–vector (bipartite) transmission, for example people and *Aedes* mosquitoes, and quadripartite transmission with birds, mosquitoes, humans and horses, suitable for West Nile virus (WNV) modelling. Both share one set of mechanics. Mosquitoes feed once per gonotrophic cycle, with a geometric number of bites per meal. Every bite chooses its host in proportion to per-individual weights such as exposure. Hosts and mosquitoes have incubation periods. Analytic reproduction numbers and outbreak probabilities are provided for checking and designing simulations.
 
 Bites.jl was developed as part of the Host-Mosquito Interaction Project (H-MIP), funded by the European Research Council (ERC) under the European Union's Horizon 2020 research and innovation programme (Grant agreement No. 853271). The quadripartite network components used for West Nile Virus modeling were added as part of the E4Warning project (Eco-Epidemiological Intelligence for early Warning and response to mosquito-borne disease risk in Endemic and Emergence settings) funded by the European Union's Horizon Europe programme under Grant Agreement 101086640.
 
@@ -80,10 +80,35 @@ out.n_human_infections    # time series of infected humans
 out.bird_generations[2]   # birds infected via the mosquitoes the index bird infected
 ```
 
+`seed_bird_ids` sets the index birds yourself. `stop_when_extinct=true` ends a run as soon as nothing is infected and gives the same result as the full run, which makes failed introductions cheap.
+
+## Host–vector model: `bite_steps_host_vector`
+
+`bite_steps_host_vector` runs the same mechanics with one host population and one mosquito population, for example residents of a city district and *Ae. albopictus*. `host_weights` holds each host's relative exposure: every bite lands on host `j` with probability proportional to `host_weights[j]`, so unequal weights make the biting network heterogeneous. Hosts have a latent (intrinsic incubation) and an infectious period. Mosquitoes have an extrinsic incubation period and transmit until they die.
+
+The index case can be drawn uniformly (`seeding=:uniform`: an imported case is a random resident) or in proportion to exposure (`seeding=:exposure`). Runs stop at extinction by default.
+
+```julia
+w = vcat(fill(1.0, 8_000), fill(9.0, 2_000))   # relative exposure of 10,000 people
+p = (host_infectious_time=5, mosquito_life_span=20, mosquito_incubation_time=8,
+     p_host_to_mosquito=0.5, p_mosquito_to_host=0.5, gonotrophic_length=4, p_extra_bite=0.3)
+
+out = bite_steps_host_vector(365, w, 20_000; p..., host_latent_time=5, seeding=:uniform)
+out.final_size, out.host_generations[2]       # hosts ever infected; offspring of the index case
+
+r0_host_vector(w, 20_000; p...)               # R0, R0_uniform (index host drawn at random) and cv2
+p_major_host_vector(w, 20_000; p...)          # outbreak probability after a uniform or exposure-weighted introduction
+```
+
+`R0` is the basic reproduction number: the dominant eigenvalue of the next-generation matrix, and the mean offspring of an index case drawn in proportion to exposure. With unequal weights it is `R0_uniform * (1 + cv2)`, where `R0_uniform` is the mean offspring of an index case drawn uniformly at random and `cv2` is the squared coefficient of variation of the weights.
+
+Mosquito survival can depend on age. Instead of `mosquito_life_span`, pass `mosquito_survival`, the probability of surviving each step by age: `mosquito_survival[a + 1]` applies at age `a`, and the last entry, which must be below 1, to every later age. `[0.9]` is constant daily survival of 0.9. A schedule with senescence, for example from a Gompertz hazard `α * exp(β * a)`, is `[exp(-α * (exp(β * (a + 1)) - exp(β * a)) / β) for a in 0:60]`. Initial ages are drawn from the stable age distribution, and `r0_host_vector` and `p_major_host_vector` take the same keyword.
+
 ## Probability generation and R₀
 
-- `distribute_bite_probabilities(D1, D2, N1, N2, expected_bites)` to draw human/mosquito bite propensities from distributions in `Distributions.jl` and scale to a target expected bites.
-- `r0_analytic(; ...)` gives the expected `R_hv`, `R_vh`, `R0` and spillover per index bird for `bite_steps_quad_decay` in a fully susceptible population, following the simulation's discrete-step mechanics.
+- `distribute_bite_probabilities(D1, D2, N1, N2, expected_bites)` draws human/mosquito bite propensities from distributions in `Distributions.jl` and scales them to a target number of expected bites.
+- `r0_analytic(; ...)` gives the expected `R_hv`, `R_vh`, `R0` and spillover per index bird for `bite_steps_quad_decay` in a fully susceptible population, following the simulation's discrete-step mechanics. `R0` is the basic reproduction number; `R0_uniform`, the mean offspring of an index bird drawn uniformly at random, is smaller when bird weights differ.
+- `r0_host_vector` and `p_major_host_vector` do the same for `bite_steps_host_vector`. The second also gives the branching-process probability of a major outbreak.
 - `calculate_r0` is deprecated: it does not compute a reproduction number (see its docstring).
 
 ## API reference
@@ -92,7 +117,10 @@ out.bird_generations[2]   # birds infected via the mosquitoes the index bird inf
 bite_steps
 bite_steps_quad
 bite_steps_quad_decay
+bite_steps_host_vector
 r0_analytic
+r0_host_vector
+p_major_host_vector
 distribute_bite_probabilities
 calculate_r0
 ```

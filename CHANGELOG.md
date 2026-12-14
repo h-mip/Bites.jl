@@ -30,6 +30,33 @@
   validation and experimental design.
 - `bite_steps_quad_decay` returns a `NamedTuple`; the first eight fields keep their previous order, so
   positional destructuring of earlier versions still works.
+- `bite_steps_host_vector`: host–vector (bipartite) transmission with the mechanics of
+  `bite_steps_quad_decay`. Bites choose hosts in proportion to per-host weights such as exposure; hosts have
+  latent and infectious periods and mosquitoes an extrinsic incubation period. The index case can be drawn
+  uniformly or in proportion to exposure. It returns time series, final size, infections by generation and
+  the extinction step.
+- `r0_host_vector` and `p_major_host_vector`: R0 and the branching-process probability of a major outbreak for
+  `bite_steps_host_vector`, after a uniform or an exposure-weighted introduction.
+- `r0_analytic` also returns `cv2_bird` and `R0_uniform`. `R0` is the basic reproduction number: the dominant
+  eigenvalue of the next-generation matrix, `R0_uniform * (1 + cv2_bird)`, which is also the mean offspring of
+  an index bird drawn in proportion to its weight. `R0_uniform = R_hv * R_vh` is the mean offspring of an index
+  bird drawn uniformly at random; the two are equal when all birds have the same weight.
+  `R0_geometric = sqrt(R0)`.
+- `bite_steps_quad_decay` keywords:
+  - `seed_bird_ids` chooses the index birds;
+  - `stop_when_extinct` ends a run once nothing is infected, with the same result as the full run.
+  A new return field, `extinction_step`, gives the step at which that happened.
+- Age-dependent mosquito survival: a `mosquito_survival` keyword in `bite_steps_quad_decay`,
+  `bite_steps_host_vector`, `r0_analytic`, `r0_host_vector` and `p_major_host_vector`.
+  - `mosquito_survival[a + 1]` is the probability that a mosquito of age `a` survives to age `a + 1`. The last
+    entry applies to every later age and must be below 1.
+  - `[p]` is constant daily survival `p`; `[ones(Λ); 0.0]` is the fixed life span `Λ`.
+  - Initial ages are drawn from the stable age distribution.
+  - Without the keyword, mosquitoes keep the fixed `mosquito_life_span`, and a seeded run gives the same result
+    as before.
+  - In the host–vector functions and `r0_analytic`, `mosquito_life_span` is now optional; give exactly one of
+    the two.
+  - `r0_analytic` and `r0_host_vector` also return `mosquito_mean_lifetime`.
 
 ### Deprecated
 - `calculate_r0`: it returns the smallest count above the seed (or a ratio of the two smallest positive

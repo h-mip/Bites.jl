@@ -303,8 +303,212 @@ import Random, Distributions, Statistics
       end
       se(x) = Statistics.std(x) / sqrt(length(x))
       @test abs(Statistics.mean(g0_mosq) - ana.R_hv) < 4 * se(g0_mosq) + 0.05
-      @test abs(Statistics.mean(g1_birds) - ana.R0) < 4 * se(g1_birds) + 0.1
+      @test abs(Statistics.mean(g1_birds) - ana.R0_uniform) < 4 * se(g1_birds) + 0.1
       @test abs(Statistics.mean(g1_humans) - ana.spillover_human) < 4 * se(g1_humans) + 0.1
+      # equal weights: no heterogeneity correction
+      @test ana.cv2_bird == 0.0
+      @test ana.R0 == ana.R0_uniform
+      @test ana.R0_geometric == sqrt(ana.R0)
+    end
+
+    @testset "bite_steps_quad_decay: chosen index cases and early stop" begin
+      args = (80, 300, 600, 0, 0, 5, 0, 0, 20, fill(1.0, 300), Float64[], Float64[], Float64[], 0.6, 0.6, 0.0, 0.0)
+      kw = (bird_incubation_time=2, mosquito_incubation_time=3, gonotrophic_length=2)
+
+      # the chosen bird is the index case and the source of the first transmission
+      tl = TransmissionEvent[]
+      Random.seed!(11)
+      o = bite_steps_quad_decay(args...; kw..., seed_bird_ids=[7], transmission_log=tl)
+      @test o.bird_generations[1] == 1
+      @test o.n_bird_infections[1] == 1
+      @test isempty(tl) || (first(tl).source_type == :bird && first(tl).source == 7)
+      two = bite_steps_quad_decay(args...; kw..., seed_bird_ids=[2, 9])
+      @test two.bird_generations[1] == 2
+      @test_throws ArgumentError bite_steps_quad_decay(args...; seed_bird_ids=[0])
+      @test_throws ArgumentError bite_steps_quad_decay(args...; seed_bird_ids=[3, 3])
+      @test_throws ArgumentError bite_steps_quad_decay(args...; stop_when_extinct=true, network_edges=BiteEdge[])
+      @test_throws ArgumentError bite_steps_quad_decay(args...; stop_when_extinct=true, collect_bite_counts=true)
+
+      # stopping at extinction gives exactly the full run's result for the same random state
+      n_extinct = 0
+      for s in 1:40
+        Random.seed!(s)
+        full = bite_steps_quad_decay(args...; kw...)
+        Random.seed!(s)
+        fast = bite_steps_quad_decay(args...; kw..., stop_when_extinct=true)
+        @test full == fast
+        n_extinct += full.extinction_step > 0
+      end
+      @test n_extinct > 0
+      # nothing seeded: extinct at step 1
+      Random.seed!(3)
+      z1 = bite_steps_quad_decay(args...; seed_birds=0, stop_when_extinct=true)
+      Random.seed!(3)
+      z2 = bite_steps_quad_decay(args...; seed_birds=0)
+      @test z1 == z2
+      @test z1.extinction_step == 1
+    end
+
+    @testset "bite_steps_host_vector: heterogeneous R0 and outbreak probability" begin
+      se(x) = Statistics.std(x) / sqrt(length(x))
+      p = (host_infectious_time=5, mosquito_life_span=20, mosquito_incubation_time=3,
+           p_host_to_mosquito=0.3, p_mosquito_to_host=0.3, gonotrophic_length=3, p_extra_bite=0.3)
+
+      # 80% of hosts with weight 1 and 20% with weight 9: mean 2.6, E[w^2] = 17
+      N = 20_000
+      M = 10_000
+      w = vcat(fill(1.0, 16_000), fill(9.0, 4_000))
+      ana = r0_host_vector(w, M; p...)
+      @test isapprox(ana.cv2, 17 / 2.6^2 - 1)
+      @test isapprox(ana.R0, ana.R0_uniform * (1 + ana.cv2))
+      @test isapprox(ana.bites_per_host_per_step, ana.bites_per_mosquito_per_step * M / N)
+      hom = r0_host_vector(fill(2.6, N), M; p...)
+      @test isapprox(hom.R0_uniform, ana.R0_uniform)  # the mean offspring of a random host ignores the spread
+      @test hom.R0 == hom.R0_uniform
+
+      # index case drawn uniformly: mean offspring R0_uniform; drawn in proportion to exposure: R0 = R0_uniform * (1 + cv2)
+      nreps = 500
+      g_unif = zeros(nreps)
+      g_expo = zeros(nreps)
+      gen1(o) = length(o.host_generations) >= 2 ? o.host_generations[2] : 0
+      for r in 1:nreps
+        Random.seed!(5000 + r)
+        g_unif[r] = gen1(bite_steps_host_vector(40, w, M; p..., host_latent_time=1, seeding=:uniform))
+        Random.seed!(9000 + r)
+        g_expo[r] = gen1(bite_steps_host_vector(40, w, M; p..., host_latent_time=1, seeding=:exposure))
+      end
+      @test abs(Statistics.mean(g_unif) - ana.R0_uniform) < 4 * se(g_unif) + 0.05
+      @test abs(Statistics.mean(g_expo) - ana.R0) < 4 * se(g_expo) + 0.1
+      @test Statistics.mean(g_expo) - Statistics.mean(g_unif) > 4 * hypot(se(g_unif), se(g_expo))
+
+      # seeding options
+      o = bite_steps_host_vector(5, w, M; p..., host_latent_time=1, seed_ids=[3])
+      @test o.seed_ids == [3]
+      @test o.host_generations[1] == 1
+      only_last = zeros(10)
+      only_last[10] = 1.0
+      @test bite_steps_host_vector(5, only_last, 50; p..., host_latent_time=1, seeding=:exposure).seed_ids == [10]
+      @test_throws ArgumentError bite_steps_host_vector(5, only_last, 50; p..., host_latent_time=1, seeding=:exposure, n_seed=2)
+      @test_throws ArgumentError bite_steps_host_vector(5, w, M; p..., host_latent_time=1, seeding=:random)
+
+      # outbreak probability: branching process against simulation, both seedings
+      # (R0 of a random host about 1.0, heterogeneous R0 about 2.5)
+      Nb = 4_000
+      Mb = 4_400
+      wb = vcat(fill(1.0, 3_200), fill(9.0, 800))
+      pm = p_major_host_vector(wb, Mb; p...)
+      hom_pm = p_major_host_vector(fill(2.6, Nb), Mb; p...)
+      @test isapprox(hom_pm.uniform, hom_pm.exposure)
+      @test pm.exposure > pm.uniform
+      nb = 600
+      major_u = zeros(nb)
+      major_e = zeros(nb)
+      for r in 1:nb
+        Random.seed!(20_000 + r)
+        major_u[r] = bite_steps_host_vector(600, wb, Mb; p..., host_latent_time=1, seeding=:uniform).final_size > 200
+        Random.seed!(30_000 + r)
+        major_e[r] = bite_steps_host_vector(600, wb, Mb; p..., host_latent_time=1, seeding=:exposure).final_size > 200
+      end
+      @test abs(Statistics.mean(major_u) - pm.uniform) < 4 * se(major_u) + 0.03
+      @test abs(Statistics.mean(major_e) - pm.exposure) < 4 * se(major_e) + 0.03
+      # below threshold there are no major outbreaks
+      sub = p_major_host_vector(fill(1.0, 1000), 100; p...)
+      @test sub.uniform == 0.0 || sub.uniform < 1e-6
+    end
+
+    @testset "age-dependent mosquito survival" begin
+      se(x) = Statistics.std(x) / sqrt(length(x))
+      base = (host_infectious_time=5, mosquito_incubation_time=3, p_host_to_mosquito=0.3, p_mosquito_to_host=0.3,
+              gonotrophic_length=3, p_extra_bite=0.3)
+      # senescence: Gompertz-type hazard 0.02 * exp(0.1 a), held constant from age 40 on
+      gomp = [exp(-0.02 * (exp(0.1 * (a + 1)) - exp(0.1 * a)) / 0.1) for a in 0:40]
+      w = vcat(fill(1.0, 1_600), fill(9.0, 400))
+      M = 2_000
+
+      # a fixed life span written as a survival schedule gives the same analytic results
+      fixed = r0_host_vector(w, M; base..., mosquito_life_span=20)
+      sched = r0_host_vector(w, M; base..., mosquito_survival=[ones(20); 0.0])
+      @test isapprox(sched.R0, fixed.R0; rtol=1e-12)
+      @test isapprox(sched.infectious_meals_per_infected_mosquito, fixed.infectious_meals_per_infected_mosquito; rtol=1e-12)
+      @test sched.mosquito_mean_lifetime == fixed.mosquito_mean_lifetime == 21
+      pf = p_major_host_vector(w, M; base..., mosquito_life_span=20)
+      ps = p_major_host_vector(w, M; base..., mosquito_survival=[ones(20); 0.0])
+      @test isapprox(ps.uniform, pf.uniform; atol=1e-10)
+      @test isapprox(ps.exposure, pf.exposure; atol=1e-10)
+
+      # constant daily survival p: p^(k_min L) / (1 - p^L) infectious meals (here k_min = 1, L = 3), mean life 1 / (1 - p)
+      c = r0_host_vector(w, M; base..., mosquito_survival=[0.9])
+      @test isapprox(c.infectious_meals_per_infected_mosquito, 0.9^3 / (1 - 0.9^3); rtol=1e-9)
+      @test isapprox(c.mosquito_mean_lifetime, 10.0; rtol=1e-9)
+
+      # exactly one of life span and schedule; a schedule lies in [0, 1] and ends below 1
+      @test_throws ArgumentError r0_host_vector(w, M; base..., mosquito_survival=[0.9, 1.0])
+      @test_throws ArgumentError r0_host_vector(w, M; base..., mosquito_survival=[1.2, 0.5])
+      @test_throws ArgumentError r0_host_vector(w, M; base..., mosquito_survival=Float64[])
+      @test_throws ArgumentError r0_host_vector(w, M; base..., mosquito_life_span=20, mosquito_survival=[0.9])
+      @test_throws ArgumentError r0_host_vector(w, M; base...)
+      @test_throws ArgumentError bite_steps_host_vector(5, w, M; base..., host_latent_time=1)
+      @test_throws ArgumentError bite_steps_quad_decay(5, 10, 10, 0, 0, 5, 0, 0, 20, fill(1.0, 10), Float64[], Float64[],
+        Float64[], 0.3, 0.3, 0.0, 0.0; mosquito_survival=[1.0])
+
+      # initial ages follow the stable age distribution, so births per step are n_mosquitoes / mean lifetime from the
+      # first step; replacements simulated after an early stop agree with the full run
+      life = r0_host_vector(w, M; base..., mosquito_survival=gomp).mosquito_mean_lifetime
+      nm = 20_000
+      q = (10, nm, 0, 0, 5, 0, 0, 0, fill(1.0, 10), Float64[], Float64[], Float64[], 0.3, 0.3, 0.0, 0.0)
+      Random.seed!(7)
+      b5 = bite_steps_quad_decay(6, q...; seed_birds=0, mosquito_survival=gomp).mosq_individuals_total - nm
+      @test abs(b5 - 5 * nm / life) < 0.05 * 5 * nm / life
+      Random.seed!(8)
+      bf = bite_steps_quad_decay(301, q...; seed_birds=0, mosquito_survival=gomp).mosq_individuals_total - nm
+      Random.seed!(8)
+      bs = bite_steps_quad_decay(301, q...; seed_birds=0, mosquito_survival=gomp, stop_when_extinct=true).mosq_individuals_total - nm
+      @test abs(bf - 300 * nm / life) < 0.01 * 300 * nm / life
+      @test abs(bs - 300 * nm / life) < 0.01 * 300 * nm / life
+
+      # early stop: every field but mosq_individuals_total equals the full run's
+      args = (80, 300, 600, 0, 0, 5, 0, 0, 20, fill(1.0, 300), Float64[], Float64[], Float64[], 0.6, 0.6, 0.0, 0.0)
+      kw = (bird_incubation_time=2, mosquito_incubation_time=3, gonotrophic_length=2, mosquito_survival=gomp)
+      epi(o) = Base.structdiff(o, NamedTuple{(:mosq_individuals_total,)})
+      n_extinct = 0
+      for s in 1:40
+        Random.seed!(s)
+        full = bite_steps_quad_decay(args...; kw...)
+        Random.seed!(s)
+        fast = bite_steps_quad_decay(args...; kw..., stop_when_extinct=true)
+        @test epi(full) == epi(fast)
+        n_extinct += full.extinction_step > 0
+      end
+      @test n_extinct > 0
+
+      # realised R0 of a random index case against the analytic R0
+      N = 10_000
+      ana = r0_host_vector(fill(1.0, N), N; base..., mosquito_survival=gomp)
+      nreps = 800
+      g1 = zeros(nreps)
+      for r in 1:nreps
+        Random.seed!(100_000 + r)
+        o = bite_steps_host_vector(80, fill(1.0, N), N; base..., mosquito_survival=gomp, host_latent_time=1)
+        g1[r] = length(o.host_generations) >= 2 ? o.host_generations[2] : 0
+      end
+      @test abs(Statistics.mean(g1) - ana.R0_uniform) < 4 * se(g1) + 0.05
+
+      # outbreak probability: branching process against simulation, both seedings
+      # (R0 of a random host about 1.3, heterogeneous R0 about 3.2)
+      wb = vcat(fill(1.0, 800), fill(9.0, 200))
+      Mb = 1_500
+      pm = p_major_host_vector(wb, Mb; base..., mosquito_survival=gomp)
+      nb = 500
+      major_u = zeros(nb)
+      major_e = zeros(nb)
+      for r in 1:nb
+        Random.seed!(80_000 + r)
+        major_u[r] = bite_steps_host_vector(600, wb, Mb; base..., mosquito_survival=gomp, host_latent_time=1, seeding=:uniform).final_size > 50
+        Random.seed!(90_000 + r)
+        major_e[r] = bite_steps_host_vector(600, wb, Mb; base..., mosquito_survival=gomp, host_latent_time=1, seeding=:exposure).final_size > 50
+      end
+      @test abs(Statistics.mean(major_u) - pm.uniform) < 4 * se(major_u) + 0.03
+      @test abs(Statistics.mean(major_e) - pm.exposure) < 4 * se(major_e) + 0.03
     end
 
 end
