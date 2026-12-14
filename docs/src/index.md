@@ -109,18 +109,22 @@ Mosquito survival can depend on age. Instead of `mosquito_life_span`, pass `mosq
 - `distribute_bite_probabilities(D1, D2, N1, N2, expected_bites)` draws human/mosquito bite propensities from distributions in `Distributions.jl` and scales them to a target number of expected bites.
 - `r0_analytic(; ...)` gives the expected `R_hv`, `R_vh`, `R0` and spillover per index bird for `bite_steps_quad_decay` in a fully susceptible population, following the simulation's discrete-step mechanics. `R0` is the basic reproduction number; `R0_uniform`, the mean offspring of an index bird drawn uniformly at random, is smaller when bird weights differ.
 - `r0_host_vector` and `p_major_host_vector` do the same for `bite_steps_host_vector`. The second also gives the branching-process probability of a major outbreak.
+- `bite_steps_tracked` runs the bipartite model of `bite_steps` and also returns infection counts by transmission generation, so `human_generations[2]` is the realised reproduction number of the index human. Its `seeding` keyword chooses the index human uniformly at random (`:uniform`) or in proportion to bite probability (`:exposure`).
+- `r0_analytic_bipartite(human_probs, mosquito_probs; ...)` gives `R0`, the basic reproduction number of the bipartite model in a fully susceptible population, and `R0_uniform`, the mean offspring of an index human drawn uniformly at random.
 - `calculate_r0` is deprecated: it does not compute a reproduction number (see its docstring).
 
 ## API reference
 
 ```@docs
 bite_steps
+bite_steps_tracked
 bite_steps_quad
 bite_steps_quad_decay
 bite_steps_host_vector
 r0_analytic
 r0_host_vector
 p_major_host_vector
+r0_analytic_bipartite
 distribute_bite_probabilities
 calculate_r0
 ```
