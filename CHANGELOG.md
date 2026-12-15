@@ -1,6 +1,12 @@
 # Changelog
 
-## Unreleased (breaking)
+## v3.0.0 (2026-12-15)
+
+Breaking: `bite_steps_quad_decay` gives different, corrected results (see "Fixed"), and its `bite_decay`
+keyword is removed in favour of `p_extra_bite`.
+
+The version in `Project.toml` now matches the release tag. It had stayed at 0.1.6 through the GitHub releases
+v1.0.0 to v2.0.1.
 
 ### Fixed
 - `bite_steps_quad_decay` chose hosts by walking every mosquito through one shared random host order per
